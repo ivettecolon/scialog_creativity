@@ -16,7 +16,9 @@
     <script src="https://unpkg.com/@jspsych/plugin-survey-multi-choice@1.1.3"></script>
     <script src="https://unpkg.com/@jspsych/plugin-survey-text@1.1.3"></script>
     <script src="https://unpkg.com/@jspsych/plugin-survey-likert@1.1.3"></script>
-    <script src="https://unpkg.com/@jspsych-contrib/plugin-pipe@0.3.0"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
     <style>
         .dat-grid { display: grid; grid-template-columns: 30px 240px; gap: 8px 6px; justify-content: center; align-items: center; }
         .dat-grid input { font-size: 16px; padding: 4px 6px; }
@@ -39,10 +41,10 @@ const CONFIG = {
 
     // Triplet trials. Fixed trials (150 conflict + 30 visual-only + 30 semantic-only)
     // are the same for every participant; the rest are generated per participant.
-    numRandomTrials: 160,   // random triplets over the 30 images (embedding coverage)
+    numRandomTrials: 360,   // random triplets over the 30 images (embedding coverage); 600 trials in total
     numRepeatTrials: 20,    // conflict trials shown a second time (response reliability)
     numCheckTrials: 10,     // attention checks (one choice is identical to the target)
-    numBlocks: 4,           // breaks between blocks
+    numBlocks: 6,           // 100 trials per block, with a break and a save between blocks
 
     // Creativity tasks
     autObjects: ["brick", "paperclip"],   // Alternative Uses Task objects (not in the image set)
@@ -51,11 +53,19 @@ const CONFIG = {
     // Text shown in the consent form and instructions; must match your approved protocol / SONA listing
     sessionLengthText: "about one hour",
 
-    // Data saving (DataPipe). This is the ID from the first THINGS triplet study; files from this
-    // study are distinguished by filenamePrefix. Replace with a new DataPipe experiment if you want
-    // the data in a separate OSF component.
-    experimentId: "Af3iIdETyeVl",
-    filenamePrefix: "things_triplet_v2",
+    // Data saving (Firebase Firestore). Each participant is ONE document,
+    // <firestoreCollection>/<session_code>, holding the full jsPsych CSV. The document is
+    // overwritten at each checkpoint, so people who quit early still leave their data so far.
+    // The web config is public by design; access is controlled by the rules in firestore.rules.
+    firebaseConfig: {
+        apiKey: "AIzaSyBVJ4IjYPcpCsKQUznxb4a7tVihxjtybQU",
+        authDomain: "scialog-triplets.firebaseapp.com",
+        projectId: "scialog-triplets",
+        storageBucket: "scialog-triplets.firebasestorage.app",
+        messagingSenderId: "942509792451",
+        appId: "1:942509792451:web:a0d97df92415d409ef9676"
+    },
+    firestoreCollection: "things_triplet_v2",
 
     // SONA integration - set these to the NEW study's values before launching
     sonaExperimentId: "REPLACE_ME",
@@ -72,7 +82,9 @@ const CONFIG = {
 const urlvar = new URLSearchParams(window.location.search);
 const sona_id = urlvar.get('workerId');
 // ?test=1 shortens the AUT timer and skips data saving / SONA redirect (for piloting the flow)
+// ?test=1&save=1 does the same but saves to the "<collection>_test" collection (to check Firebase)
 const TEST_MODE = urlvar.get('test') === '1';
+const SAVE_DATA = !TEST_MODE || urlvar.get('save') === '1';
 
 const jsPsych = initJsPsych({
     show_progress_bar: true,
@@ -90,7 +102,6 @@ const jsPsych = initJsPsych({
 });
 
 const secret_code = jsPsych.randomization.randomID(8);
-const filename = `${CONFIG.filenamePrefix}_${secret_code}.csv`;
 jsPsych.data.addProperties({ worker_id: sona_id, session_code: secret_code });
 
 if (CONFIG.sonaExperimentId === "REPLACE_ME") {
@@ -103,12 +114,69 @@ let ITEM_INFO = {};      // image_name -> item
 let n_main_trials = 0;
 let completed_main_trials = 0;
 
-const saveData = (suffix) => ({
-    type: jsPsychPipe,
-    action: "save",
-    experiment_id: CONFIG.experimentId,
-    filename: suffix ? filename.replace('.csv', `_${suffix}.csv`) : filename,
-    data_string: () => jsPsych.data.get().csv()
+// ---------------------------------------------------------------------------
+// Firebase: one document per participant
+// ---------------------------------------------------------------------------
+let sessionRef = null;
+let firebaseUid = null;
+let firebaseReady = Promise.reject(new Error('saving disabled'));
+firebaseReady.catch(() => {});
+
+if (SAVE_DATA) {
+    firebaseReady = (async () => {
+        firebase.initializeApp(CONFIG.firebaseConfig);
+        const cred = await firebase.auth().signInAnonymously();
+        firebaseUid = cred.user.uid;
+        const collection = CONFIG.firestoreCollection + (TEST_MODE ? '_test' : '');
+        sessionRef = firebase.firestore().collection(collection).doc(secret_code);
+        await sessionRef.set({
+            uid: firebaseUid,
+            worker_id: sona_id || '',
+            session_code: secret_code,
+            stage: 'started',
+            started: firebase.firestore.FieldValue.serverTimestamp(),
+            user_agent: navigator.userAgent
+        });
+    })();
+    firebaseReady.catch(e => console.error('Firebase setup failed:', e));
+}
+
+// gzip + base64, only used if the CSV gets close to Firestore's 1 MiB document limit
+async function gzipBase64(text) {
+    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+    const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+}
+
+async function writeSession(stage) {
+    await firebaseReady;
+    const csv = jsPsych.data.get().csv();
+    const big = new Blob([csv]).size > 900000;
+    const doc = {
+        uid: firebaseUid,
+        stage: stage,
+        n_rows: jsPsych.data.get().count(),
+        updated: firebase.firestore.FieldValue.serverTimestamp(),
+        encoding: big ? 'gzip-base64' : 'plain',
+        csv: big ? await gzipBase64(csv) : csv
+    };
+    if (stage === 'complete') doc.finished = firebase.firestore.FieldValue.serverTimestamp();
+    await sessionRef.set(doc, { merge: true });
+}
+
+// Checkpoint: overwrite this participant's document with all data so far.
+// Mid-session checkpoints don't make the participant wait; the final one waits (up to 20 s)
+// so the write finishes before the SONA redirect.
+const saveData = (stage) => ({
+    type: jsPsychCallFunction,
+    async: true,
+    func: (done) => {
+        const write = writeSession(stage).catch(e => console.error(`Save (${stage}) failed:`, e));
+        if (stage !== 'complete') { done(); return; }
+        Promise.race([write, new Promise(r => setTimeout(r, 20000))]).then(() => done());
+    }
 });
 
 // ============================================================================
@@ -229,7 +297,7 @@ const overview = {
         <p>This study has three parts:</p>
         <ol>
             <li>Two short word and idea tasks (about 8 minutes)</li>
-            <li>A picture similarity task (about 30 minutes, with breaks)</li>
+            <li>A picture similarity task (about 45 minutes, with breaks)</li>
             <li>A few questionnaires about how you think (about 10 minutes)</li>
         </ol>
         <p>Please complete the study in one sitting, on your own, without looking anything up.</p>
@@ -742,30 +810,34 @@ async function initializeExperiment() {
         stimulus: "<p>Time is up. Nice work!</p><p>Next is the picture task.</p>",
         choices: ["Continue"]
     });
+    if (SAVE_DATA) timeline.push(saveData('creativity_done'));
 
     // Part 2: triplets, in blocks with breaks
     timeline.push(triplet_instructions);
     const chunkSize = Math.ceil(allTrials.length / CONFIG.numBlocks);
     for (let i = 0; i < allTrials.length; i += chunkSize) {
         timeline.push(Object.assign({}, mainProcedure, { timeline_variables: allTrials.slice(i, i + chunkSize) }));
+        if (SAVE_DATA) timeline.push(saveData(`triplet_block_${i / chunkSize + 1}`));
         if (i + chunkSize < allTrials.length) timeline.push(breakTrial);
     }
     timeline.push(strategy);
-    if (!TEST_MODE) timeline.push(saveData('partial'));   // safety copy before the questionnaires
+    if (SAVE_DATA) timeline.push(saveData('triplets_done'));
 
     // Part 3: questionnaires
     timeline.push(questionnaire_instructions);
     timeline.push(vviq_instructions);
     vviq_pages.forEach(p => timeline.push(p));
+    if (SAVE_DATA) timeline.push(saveData('vviq_done'));
     timeline.push(irq_instructions);
     irqPages().forEach(p => timeline.push(p));
+    if (SAVE_DATA) timeline.push(saveData('irq_done'));
     timeline.push(sscs);
     timeline.push(demographic_instructions);
     timeline.push(demographics);
     timeline.push(id_age);
     timeline.push(vision);
     timeline.push(summary);
-    if (!TEST_MODE) timeline.push(saveData(''));
+    if (SAVE_DATA) timeline.push(saveData('complete'));
     timeline.push(goodbye);
 
     jsPsych.run(timeline);
