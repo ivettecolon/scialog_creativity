@@ -41,8 +41,8 @@ const CONFIG = {
 
     // Triplet trials. Fixed trials (150 conflict + 30 visual-only + 30 semantic-only)
     // are the same for every participant; the rest are generated per participant.
-    numRandomTrials: 360,   // random triplets over the 30 images (embedding coverage); 600 trials in total
-    numRepeatTrials: 20,    // conflict trials shown a second time (response reliability)
+    numRandomTrials: 380,   // random triplets over the 30 images (embedding coverage); 600 trials in total
+    numRepeatTrials: 0,     // conflict trials shown a second time (off: those trials are random instead)
     numCheckTrials: 10,     // attention checks (one choice is identical to the target)
     numBlocks: 6,           // 100 trials per block, with a break and a save between blocks
 
@@ -50,8 +50,8 @@ const CONFIG = {
     autObjects: ["brick", "paperclip"],   // Alternative Uses Task objects (not in the image set)
     autSeconds: 120,                      // time per object
 
-    // Text shown in the consent form and instructions; must match your approved protocol / SONA listing
-    sessionLengthText: "about one hour",
+    // Text shown in the consent form and instructions; must match your approved protocol / Prolific listing
+    sessionLengthText: "about an hour",
 
     // Data saving (Firebase Firestore). Each participant is ONE document,
     // <firestoreCollection>/<session_code>, holding the full jsPsych CSV. The document is
@@ -67,9 +67,8 @@ const CONFIG = {
     },
     firestoreCollection: "things_triplet_v2",
 
-    // SONA integration - set these to the NEW study's values before launching
-    sonaExperimentId: "REPLACE_ME",
-    sonaCreditToken: "REPLACE_ME",
+    // Prolific completion code - copy it from the study's setup page on Prolific before launching
+    prolificCompletionCode: "C6RUUM74",
 
     // RT (ms) below which participants get a "too fast" warning
     speedThreshold: 900
@@ -80,8 +79,9 @@ const CONFIG = {
 // ============================================================================
 
 const urlvar = new URLSearchParams(window.location.search);
-const sona_id = urlvar.get('workerId');
-// ?test=1 shortens the AUT timer and skips data saving / SONA redirect (for piloting the flow)
+// Prolific ID from the URL (?workerId=... or ?PROLIFIC_PID=...)
+const worker_id = urlvar.get('workerId') || urlvar.get('PROLIFIC_PID');
+// ?test=1 shortens the AUT timer and skips data saving / Prolific redirect (for piloting the flow)
 // ?test=1&save=1 does the same but saves to the "<collection>_test" collection (to check Firebase)
 const TEST_MODE = urlvar.get('test') === '1';
 const SAVE_DATA = !TEST_MODE || urlvar.get('save') === '1';
@@ -96,16 +96,16 @@ const jsPsych = initJsPsych({
             jsPsych.data.displayData('csv');
             return;
         }
-        const completionUrl = `https://uwmadison.sona-systems.com/webstudy_credit.aspx?experiment_id=${CONFIG.sonaExperimentId}&credit_token=${CONFIG.sonaCreditToken}&survey_code=${sona_id}`;
+        const completionUrl = `https://app.prolific.com/submissions/complete?cc=${CONFIG.prolificCompletionCode}`;
         window.location.assign(completionUrl);
     }
 });
 
 const secret_code = jsPsych.randomization.randomID(8);
-jsPsych.data.addProperties({ worker_id: sona_id, session_code: secret_code });
+jsPsych.data.addProperties({ worker_id: worker_id, session_code: secret_code });
 
-if (CONFIG.sonaExperimentId === "REPLACE_ME") {
-    console.warn("CONFIG.sonaExperimentId / sonaCreditToken are placeholders - set them before launching.");
+if (CONFIG.prolificCompletionCode === "REPLACE_ME") {
+    console.warn("CONFIG.prolificCompletionCode is a placeholder - set it before launching.");
 }
 
 const timeline = [];
@@ -131,7 +131,7 @@ if (SAVE_DATA) {
         sessionRef = firebase.firestore().collection(collection).doc(secret_code);
         await sessionRef.set({
             uid: firebaseUid,
-            worker_id: sona_id || '',
+            worker_id: worker_id || '',
             session_code: secret_code,
             stage: 'started',
             started: firebase.firestore.FieldValue.serverTimestamp(),
@@ -168,7 +168,7 @@ async function writeSession(stage) {
 
 // Checkpoint: overwrite this participant's document with all data so far.
 // Mid-session checkpoints don't make the participant wait; the final one waits (up to 20 s)
-// so the write finishes before the SONA redirect.
+// so the write finishes before the Prolific redirect.
 const saveData = (stage) => ({
     type: jsPsychCallFunction,
     async: true,
@@ -250,7 +250,7 @@ const welcome = {
 
 const fullscreen = { type: jsPsychFullscreen, fullscreen_mode: true };
 
-// Consent - SONA (UW-Madison) consent form
+// Consent - KC lab Prolific (UW-Madison) consent form, from kc_lab_consent_prolific.png
 const consent = {
     type: jsPsychHtmlButtonResponse,
     stimulus: `<div class="left-text" style="max-width:700px;">
@@ -260,13 +260,13 @@ const consent = {
         <p><strong>Principal Investigator:</strong> Tim Rogers (ttrogers@wisc.edu)</p>
 
         <h4>DESCRIPTION OF THE RESEARCH</h4>
-        <p>You are invited to participate in a research study about the process by which people learn to recognize and understand the meanings of words and pictures. This study is recruiting participants above the age of 18 who are students in the Psychology Department. Your participation is voluntary. The research will be conducted online through a web browser.</p>
+        <p>You are invited to participate in a research study about the process by which people learn to recognize and understand the meanings of words and pictures. This study is recruiting participants from Amazon Mechanical Turk and/or Prolific who are above the age of 18. Your participation is voluntary. The research will be conducted online through a web browser.</p>
 
         <h4>WHAT WILL MY PARTICIPATION INVOLVE?</h4>
         <p>Participants will be asked to complete one session of ${CONFIG.sessionLengthText}. During this time you will view words or pictures on the computer screen and will be asked to press keys on the keyboard or mouse in response. You may also be asked to complete one or more questionnaires.</p>
 
         <h4>HOW WILL I BE COMPENSATED FOR PARTICIPATING?</h4>
-        <p>You will be compensated with research participation credit at the normal rate of 1 credit for every half hour of participation.</p>
+        <p>You will be compensated with a payment equivalent to $12 per hour based on the expected time to complete the session. For example, a task expected to take 10 minutes to complete will be compensated with $1.20. The funds will be transferred to your account on Amazon Mechanical Turk or Prolific when you enter your study completion code.</p>
 
         <h4>ARE THERE ANY RISKS TO ME?</h4>
         <p>Participants may risk accidental breach of confidentiality. There are no other anticipated risks to subjects participating in this experiment.</p>
@@ -278,15 +278,13 @@ const consent = {
         <p>All data will be identified only with a randomly-generated participant number and not with your name or other identifying information. While there will probably be publications as a result of this study, your name will not be used. Only group characteristics will be published.</p>
 
         <h4>WHOM SHOULD I CONTACT IF I HAVE QUESTIONS?</h4>
-        <p>You may ask any questions about the research at any time by emailing the Principal Investigator Tim Rogers at ttrogers@wisc.edu. If you have questions about your rights as a research participant you should contact the Social &amp; Behavioral Science IRB at UW Madison at (608) 263-2320.</p>
-
-        <p>Your participation is completely voluntary. If you decide not to participate or to withdraw from the study it will have no effect on your grade in class.</p>
+        <p>You may ask any questions about the research at any time by emailing the Principal Investigator Tim Rogers at ttrogers@wisc.edu. If you have any questions about your rights as a research participant or have complaints about the research study or study team, call the confidential research compliance line at 1-833-652-2506. Staff will work with you to address concerns about research participation and assist in resolving problems.</p>
 
         <p>Clicking &ldquo;I consent&rdquo; below indicates that you have read this document and voluntarily consent to participate in the study.</p>
 
         <p style="border: 2px solid #b00; background: #fdd; padding: 12px; border-radius: 6px;">
             <strong>Important:</strong> Do not refresh or reload this page at any time during the experiment.
-            Refreshing will result in the loss of your data and can affect your credit.</p>
+            Refreshing will result in the loss of your data and can affect your payment.</p>
     </div>`,
     choices: ["I consent"]
 };
@@ -758,7 +756,7 @@ const vision = {
 
 const goodbye = {
     type: jsPsychHtmlButtonResponse,
-    stimulus: "Woohoo! You have finished the experiment.<br>Click the button below to complete the experiment and receive your SONA credit.<br><br>",
+    stimulus: "Woohoo! You have finished the experiment.<br>Click the button below to return to Prolific and receive your payment.<br><br>",
     choices: ['Complete Experiment']
 };
 
